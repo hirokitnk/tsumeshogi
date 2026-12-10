@@ -1,0 +1,14 @@
+{
+  "name": "tsume-shogi",
+  "private": true,
+  "workspaces": ["packages/*", "tools/*"],
+  "scripts": {
+    "test": "vitest run",
+    "typecheck": "tsc -p packages/engine --noEmit"
+  },
+  "devDependencies": {
+    "typescript": "5.6.3",
+    "vitest": "2.1.8",
+    "tsx": "4.19.2"
+  }
+}
