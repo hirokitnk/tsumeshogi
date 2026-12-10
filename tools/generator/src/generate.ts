@@ -8,7 +8,8 @@
 //   3. greedy removal of pieces that are not needed (condition 3)
 //   4. main line must be unique (condition 1) and use every hand piece (condition 2)
 //   5. at least --min-checks checking moves at the start (condition 4)
-import { writeFileSync } from 'node:fs';
+import { appendFileSync } from 'node:fs';
+import { DEFAULT_RULES, Rules, evaluate, withOnePieceRemoved } from './quality';
 import {
   BLACK,
   FU,
@@ -20,7 +21,6 @@ import {
   KY,
   NG,
   NK,
-  NodeLimitExceeded,
   OU,
   Position,
   RY,
@@ -34,17 +34,14 @@ import {
   moveToKanji,
   moveToUsi,
   onBoard,
-  pieceType,
-  pieceColor,
   sq,
-
 
   toSfen,
   validateTsume,
 } from '@tsume/engine';
 
 export interface Problem {
-  id: string;
+  id?: string;
   sfen: string;
   ply: number;
   moves: string[];
@@ -111,42 +108,17 @@ function randomPosition(r: Rand, ply: number): Position | null {
 
 // --- checks -------------------------------------------------------------------
 
-interface Verdict {
-  ok: boolean;
-  moves?: number[];
-}
-
-/** Conditions 1, 2 and exact length. */
-function check(solver: TsumeSolver, pos: Position, ply: number): Verdict {
-  solver.reset();
-  try {
-    if (solver.mateLength(pos, ply) !== ply) return { ok: false };
-    const a = solver.analyze(pos, ply);
-    if (!a || !a.unique || a.leftover !== 0) return { ok: false };
-    return { ok: true, moves: a.mainLine };
-  } catch (e) {
-    if (e instanceof NodeLimitExceeded) return { ok: false };
-    throw e;
-  }
-}
-
 /** Remove pieces that are not needed, as long as the problem stays valid. */
-function minimize(solver: TsumeSolver, pos: Position, ply: number): Position {
+function minimize(solver: TsumeSolver, pos: Position, ply: number, rules: Rules): Position {
   let cur = pos;
   let changed = true;
   while (changed) {
     changed = false;
-    for (let s = 0; s < 81; s++) {
-      const p = cur.board[s];
-      if (!p || (pieceType(p) === OU && pieceColor(p) === WHITE)) continue;
-      const next = cur.clone();
-      next.board[s] = 0;
-      next.refresh();
-      if (validateTsume(next)) continue;
-      fillDefenderHand(next);
-      if (check(solver, next, ply).ok) {
+    for (const next of withOnePieceRemoved(cur)) {
+      if (evaluate(solver, next, ply, rules).ok) {
         cur = next;
         changed = true;
+        break;
       }
     }
   }
@@ -163,43 +135,43 @@ function toProblem(pos: Position, ply: number, moves: number[], checks: number):
     p.doMove(m);
   }
   const sfen = toSfen(pos);
-  return { id: '', sfen, ply, moves: moves.map(moveToUsi), kif, checks };
+  return { sfen, ply, moves: moves.map(moveToUsi), kif, checks };
 }
 
 export function generate(opts: {
   ply: number;
   count: number;
   seed: number;
-  minChecks: number;
+  rules: Rules;
   maxSeconds: number;
-  log?: (s: string) => void;
-}): Problem[] {
+  onProblem: (p: Problem, stats: string) => void;
+}): number {
   const r = mulberry(opts.seed);
   const solver = new TsumeSolver(opts.ply <= 3 ? 200_000 : 1_000_000);
   const seen = new Set<string>();
-  const out: Problem[] = [];
   const start = Date.now();
   let tried = 0;
-  while (out.length < opts.count && Date.now() - start < opts.maxSeconds * 1000) {
+  while (seen.size < opts.count && Date.now() - start < opts.maxSeconds * 1000) {
     tried++;
     const pos = randomPosition(r, opts.ply);
     if (!pos) continue;
-    if (!check(solver, pos, opts.ply).ok) continue;
-    const min = minimize(solver, pos, opts.ply);
-    const v = check(solver, min, opts.ply);
-    if (!v.ok || !v.moves) continue;
+    if (!evaluate(solver, pos, opts.ply, opts.rules).ok) continue;
+    const min = minimize(solver, pos, opts.ply, opts.rules);
+    const v = evaluate(solver, min, opts.ply, opts.rules);
+    if (!v.ok) continue;
     const checks = min.checkMoves().length;
-    if (checks < opts.minChecks) continue;
+    if (checks < opts.rules.minChecks) continue;
     const prob = toProblem(min, opts.ply, v.moves, checks);
     if (seen.has(prob.sfen)) continue;
     seen.add(prob.sfen);
-    out.push(prob);
-    opts.log?.(`#${out.length} (tried ${tried}, ${((Date.now() - start) / 1000).toFixed(1)}s) ${prob.sfen}  ${prob.kif.join(' ')}`);
+    opts.onProblem(prob, `#${seen.size} (tried ${tried}, ${((Date.now() - start) / 1000).toFixed(1)}s)`);
   }
-  return out;
+  return seen.size;
 }
 
 // --- CLI ----------------------------------------------------------------------
+// Each problem is appended to --out as one JSON line as soon as it is found,
+// so a long run can be stopped at any time without losing work.
 
 function arg(name: string, def: string): string {
   const i = process.argv.indexOf(`--${name}`);
@@ -207,18 +179,20 @@ function arg(name: string, def: string): string {
 }
 
 if (process.argv[1] && process.argv[1].endsWith('generate.ts')) {
-  const ply = Number(arg('ply', '3'));
-  const problems = generate({
-    ply,
+  const outPath = arg('out', '');
+  generate({
+    ply: Number(arg('ply', '3')),
     count: Number(arg('count', '20')),
     seed: Number(arg('seed', '1')),
-    minChecks: Number(arg('min-checks', '3')),
+    rules: {
+      minChecks: Number(arg('min-checks', String(DEFAULT_RULES.minChecks))),
+      maxInterpositions: Number(arg('max-interpositions', String(DEFAULT_RULES.maxInterpositions))),
+    },
     maxSeconds: Number(arg('seconds', '600')),
-    log: (s) => console.error(s),
+    onProblem: (p, stats) => {
+      console.error(`${stats} ${p.sfen}  ${p.kif.join(' ')}`);
+      if (outPath) appendFileSync(outPath, JSON.stringify(p) + '\n');
+      else console.log(JSON.stringify(p));
+    },
   });
-  problems.forEach((p, i) => (p.id = `${ply}-${String(i + 1).padStart(4, '0')}`));
-  const outPath = arg('out', '');
-  if (outPath) writeFileSync(outPath, JSON.stringify(problems, null, 1));
-  else console.log(JSON.stringify(problems, null, 1));
 }
-
